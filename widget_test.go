@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"image"
 	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,5 +288,97 @@ func TestMsDuration(t *testing.T) {
 	}
 	if got := msDuration(^uint(0)); got <= 0 {
 		t.Errorf("msDuration(max) = %v, want it to saturate", got)
+	}
+}
+
+func TestRunCommandTimeout(t *testing.T) {
+	old := commandTimeout
+	commandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { commandTimeout = old })
+
+	// the background sleep keeps stdout open; it must die with its group
+	start := time.Now()
+	_, err := runCommand("sleep 30 & sleep 30; echo late")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runCommand() error = %v, want a timeout", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("runCommand() took %s, the process group wasn't killed", took)
+	}
+
+	out, err := runCommand("echo ok")
+	if err != nil || out != "ok" {
+		t.Errorf("runCommand(echo ok) = %q, %v", out, err)
+	}
+}
+
+func TestLoadImageLimits(t *testing.T) {
+	dir := t.TempDir()
+
+	// a tiny PNG header declaring a huge image must be refused before decoding
+	huge := filepath.Join(dir, "huge.png")
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, maxImageEdge+1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(huge, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadImage(huge); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("loadImage(huge) error = %v, want too large", err)
+	}
+
+	big := filepath.Join(dir, "big.png")
+	if err := os.WriteFile(big, make([]byte, maxImageFileSize+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadImage(big); err == nil || !strings.Contains(err.Error(), "too big") {
+		t.Errorf("loadImage(big) error = %v, want too big", err)
+	}
+
+	if _, err := loadImage(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("loadImage(dir) error = %v, want not a regular file", err)
+	}
+
+	ok := filepath.Join(dir, "ok.png")
+	buf.Reset()
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 72, 72))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ok, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if img, err := loadImage(ok); err != nil || img.Bounds().Dx() != 72 {
+		t.Errorf("loadImage(ok) = %v, %v", img, err)
+	}
+}
+
+func TestRunCommandOutputLimit(t *testing.T) {
+	start := time.Now()
+	if _, err := runCommand("yes"); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("runCommand(yes) error = %v, want output limit", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("runCommand(yes) took %s, the command wasn't stopped", took)
+	}
+}
+
+func TestLoadImageFIFO(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "icon.png")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip("can't create a FIFO:", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := loadImage(fifo)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("loadImage(fifo) error = %v, want not a regular file", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("loadImage(fifo) blocked")
 	}
 }

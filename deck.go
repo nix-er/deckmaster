@@ -116,13 +116,8 @@ func LoadDeck(dev *streamdeck.Device, base string, deck string) (*Deck, error) {
 
 // loads a background image.
 func (d *Deck) loadBackground(dev *streamdeck.Device, bg string) error {
-	f, err := os.Open(bg)
-	if err != nil {
-		return err
-	}
-	defer f.Close() //nolint:errcheck
-
-	background, _, err := image.Decode(f)
+	// with the same size limits as icons
+	background, err := loadImage(bg)
 	if err != nil {
 		return err
 	}
@@ -382,6 +377,10 @@ func executeCommand(cmd string) {
 	}
 	if exp, err := expandPath("", args[0]); err == nil {
 		args[0] = exp
+	}
+	if err := checkCommandTrusted(args[0]); err != nil {
+		fmt.Fprintf(os.Stderr, "Refusing to run command: %s\n", err)
+		return
 	}
 
 	c := exec.Command(args[0], args[1:]...) //nolint:gosec

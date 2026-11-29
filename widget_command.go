@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -165,10 +167,62 @@ func (r *commandRunner) run() {
 	r.fresh = true
 }
 
+// commandTimeout limits how long a widget command may run. Widgets poll, so
+// a command that hangs would otherwise freeze its widget for good.
+var commandTimeout = 10 * time.Second
+
+// runCommand runs a widget command through the shell and returns its output
+// without the trailing newline. The command runs in its own process group,
+// which gets killed as a whole when the command times out, so children it
+// started (e.g. a pipeline) don't linger.
 func runCommand(command string) (string, error) {
-	output, err := exec.Command("sh", "-c", command).Output()
+	if err := checkCommandTrusted(shellProgram(command)); err != nil {
+		return "", fmt.Errorf("refusing to run: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+
+	c := exec.CommandContext(ctx, "sh", "-c", command)
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error {
+		// a negative pid signals the whole process group
+		return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+	}
+	// don't wait for grandchildren that keep stdout open after the kill
+	c.WaitDelay = time.Second
+
+	var out cappedBuffer
+	c.Stdout = &out
+	err := c.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return "", fmt.Errorf("timed out after %s", commandTimeout)
+	}
+	if out.exceeded {
+		return "", fmt.Errorf("printed more than %d bytes", maxCommandOutput)
+	}
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(string(output), "\n"), nil
+	return strings.TrimSuffix(out.String(), "\n"), nil
+}
+
+// maxCommandOutput limits what a widget command may print. Widgets show a
+// few words or a path; a command flooding its output would otherwise grow
+// deckmaster's memory without bound.
+const maxCommandOutput = 64 << 10
+
+// cappedBuffer collects output up to maxCommandOutput bytes. Writing more
+// fails, which ends the command with a broken pipe.
+type cappedBuffer struct {
+	strings.Builder
+	exceeded bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.Len()+len(p) > maxCommandOutput {
+		b.exceeded = true
+		return 0, fmt.Errorf("output exceeds %d bytes", maxCommandOutput)
+	}
+	return b.Builder.Write(p)
 }
